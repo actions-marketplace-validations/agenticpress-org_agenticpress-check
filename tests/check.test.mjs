@@ -5,12 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   BATCH_LIMIT,
+  MAX_GITIGNORE_LINE_LENGTH,
+  MAX_SCANNED_FILES,
   STICKY_MARKER,
   chunkArray,
   collectTargets,
   evaluateThresholds,
   formatMarkdownReport,
   parseDockerfile,
+  parseGitignore,
   parseGoMod,
   parsePackageJson,
   parsePyprojectToml,
@@ -19,6 +22,7 @@ import {
   run,
   scanModelIdentifiers,
   upsertStickyPrComment,
+  walkRepoFiles,
 } from '../scripts/check.mjs';
 
 test('parseDockerfile extracts runtime and OS versions accurately', () => {
@@ -282,4 +286,42 @@ test('run fails fast when working-directory does not exist', async () => {
     }),
     /Working directory does not exist/,
   );
+});
+
+test('parseGitignore safely skips overly long lines, collapses repeated ** globs, and walkRepoFiles respects maxFiles cap', () => {
+  const longLine = 'a/'.repeat(MAX_GITIGNORE_LINE_LENGTH) + '*.log';
+  const rules = parseGitignore(`${longLine}\n**/**/**/dist/\n*.tmp\n`);
+  assert.equal(rules.length, 2);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ap-check-limits-'));
+  try {
+    for (let i = 0; i < 6; i += 1) {
+      fs.writeFileSync(path.join(tmp, `file-${i}.ts`), 'const m = "gpt-5";\n');
+    }
+    const capped = walkRepoFiles(tmp, { maxFiles: 3 });
+    assert.equal(capped.length, 3);
+    assert.ok(MAX_SCANNED_FILES === 10_000);
+
+    // Oversized (>512 KB) files are skipped gracefully
+    fs.writeFileSync(path.join(tmp, 'huge.json'), '{"k":"' + 'x'.repeat(550 * 1024) + '"}\n');
+    const collected = collectTargets(tmp, { scanModels: true });
+    assert.ok(collected.has('gpt-5'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('run rejects working-directory path traversal outside GITHUB_WORKSPACE', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ap-check-ws-'));
+  try {
+    await assert.rejects(
+      run({
+        GITHUB_WORKSPACE: tmp,
+        INPUT_WORKING_DIRECTORY: '../../',
+      }),
+      /working-directory must stay within GITHUB_WORKSPACE/,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

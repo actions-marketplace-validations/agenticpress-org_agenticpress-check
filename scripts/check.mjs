@@ -6,6 +6,8 @@ import { pathToFileURL } from 'node:url';
 
 export const DEFAULT_API_BASE = 'https://agenticpress.org';
 export const BATCH_LIMIT = 15;
+export const MAX_SCANNED_FILES = 10_000;
+export const MAX_GITIGNORE_LINE_LENGTH = 200;
 export const STICKY_MARKER = '<!-- agenticpress-check-sticky -->';
 
 const ALWAYS_IGNORED_DIRS = new Set([
@@ -60,18 +62,26 @@ export function parseGitignore(gitignoreText) {
   for (const rawLine of gitignoreText.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#') || line.startsWith('!')) continue;
+    if (line.length > MAX_GITIGNORE_LINE_LENGTH) continue;
     const dirOnly = line.endsWith('/');
-    const clean = line.replace(/^\/+/, '').replace(/\/+$/, '');
+    const clean = line
+      .replace(/^\/+/, '')
+      .replace(/(?:\*\*\/?){2,}/g, '**/')
+      .replace(/\/+$/, '');
     if (!clean) continue;
     const regexStr = clean
       .replace(/[.+^${}()|[\]\\]/g, '\\$&')
       .replace(/\*\*/g, '.*')
       .replace(/\*/g, '[^/]*')
       .replace(/\?/g, '[^/]');
-    const regex = clean.includes('/')
-      ? new RegExp(`^${regexStr}(?:/.*)?$`)
-      : new RegExp(`(?:^|/)${regexStr}(?:/.*)?$`);
-    rules.push({ dirOnly, regex });
+    try {
+      const regex = clean.includes('/')
+        ? new RegExp(`^${regexStr}(?:/.*)?$`)
+        : new RegExp(`(?:^|/)${regexStr}(?:/.*)?$`);
+      rules.push({ dirOnly, regex });
+    } catch {
+      // Skip malformed ignore patterns instead of crashing the Action
+    }
   }
   return rules;
 }
@@ -90,7 +100,7 @@ export function isIgnored(relPath, isDir, rules) {
 /**
  * Walk a directory respecting built-in ignores and root `.gitignore`.
  */
-export function walkRepoFiles(rootDir) {
+export function walkRepoFiles(rootDir, { maxFiles = MAX_SCANNED_FILES } = {}) {
   const gitignorePath = path.join(rootDir, '.gitignore');
   const rules = fs.existsSync(gitignorePath)
     ? parseGitignore(fs.readFileSync(gitignorePath, 'utf8'))
@@ -98,6 +108,7 @@ export function walkRepoFiles(rootDir) {
 
   const files = [];
   function visit(currentDir) {
+    if (files.length >= maxFiles) return;
     let entries;
     try {
       entries = fs.readdirSync(currentDir, { withFileTypes: true });
@@ -105,6 +116,7 @@ export function walkRepoFiles(rootDir) {
       return;
     }
     for (const entry of entries) {
+      if (files.length >= maxFiles) return;
       const fullPath = path.join(currentDir, entry.name);
       const relPath = path.relative(rootDir, fullPath);
       if (entry.isDirectory()) {
@@ -278,9 +290,14 @@ export function collectTargets(rootDir, { scanModels = true } = {}) {
     const posixRel = relPath.split(path.sep).join('/');
     const base = path.posix.basename(posixRel);
     if (IGNORED_FILES.has(base)) continue;
-    const stat = fs.statSync(fullPath);
-    if (stat.size > 512 * 1024) continue; // skip large generated/minified blobs
-    const content = fs.readFileSync(fullPath, 'utf8');
+    let content;
+    try {
+      const stat = fs.statSync(fullPath);
+      if (stat.size > 512 * 1024) continue; // skip large generated/minified blobs
+      content = fs.readFileSync(fullPath, 'utf8');
+    } catch {
+      continue;
+    }
     const ext = path.posix.extname(base).toLowerCase();
 
     if (base === 'Dockerfile' || base.startsWith('Dockerfile.') || base.endsWith('.dockerfile')) {
@@ -319,7 +336,7 @@ export async function queryAgenticPressBatch(targets, { apiBase = DEFAULT_API_BA
     const res = await fetchImpl(url, {
       headers: {
         Accept: 'application/json',
-        'User-Agent': 'agenticpress-check/1.0 (+https://github.com/agenticpress-org/agenticpress-check)',
+        'User-Agent': 'agenticpress-check/1.0.1 (+https://github.com/agenticpress-org/agenticpress-check)',
       },
       signal: AbortSignal.timeout(15_000),
     });
@@ -493,9 +510,13 @@ function getPrNumberFromEvent(eventPath) {
 }
 
 export async function run(env = process.env, { fetchImpl = fetch } = {}) {
-  const workspace = env.GITHUB_WORKSPACE || process.cwd();
+  const resolvedWorkspace = path.resolve(env.GITHUB_WORKSPACE || process.cwd());
   const workingDir = env.INPUT_WORKING_DIRECTORY || '.';
-  const scanRoot = path.resolve(workspace, workingDir);
+  const scanRoot = path.resolve(resolvedWorkspace, workingDir);
+  const relFromWorkspace = path.relative(resolvedWorkspace, scanRoot);
+  if (relFromWorkspace.startsWith('..') || path.isAbsolute(relFromWorkspace)) {
+    throw new Error('working-directory must stay within GITHUB_WORKSPACE.');
+  }
   if (!fs.existsSync(scanRoot) || !fs.statSync(scanRoot).isDirectory()) {
     throw new Error(`Working directory does not exist: ${workingDir}`);
   }
