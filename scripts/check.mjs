@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+export const VERSION = '1.1.0';
 export const DEFAULT_API_BASE = 'https://agenticpress.org';
 export const BATCH_LIMIT = 15;
 export const MAX_SCANNED_FILES = 10_000;
@@ -49,7 +50,7 @@ const IGNORED_FILES = new Set([
 ]);
 
 const MODEL_ID_REGEX =
-  /\b(?:gpt-(?:3\.5|[4-9](?:o|\.\d+)?)(?:-[a-z0-9.]+)*|o[134]-(?:mini|pro|preview|\d{4}-\d{2}-\d{2})(?:-[a-z0-9.]+)*|text-embedding-(?:ada-002|3-small|3-large)|claude-(?:3(?:\.\d+)?|[4-9](?:\.\d+)?|(?:sonnet|opus|haiku)-[4-9](?:[.-]\d+)*)(?:-[a-z0-9.]+)*|gemini-(?:1\.0|1\.5|[2-9](?:\.\d+)?)(?:-[a-z0-9.]+)*)\b/gi;
+  /\b(?:gpt-(?:3\.5|[4-9](?:o|\.\d+)?)(?:-[a-z0-9.]+)*|o[134]-(?:mini|pro|preview|\d{4}-\d{2}-\d{2})(?:-[a-z0-9.]+)*|text-embedding-(?:ada-002|3-small|3-large)|claude-(?:3(?:\.\d+)?|[4-9](?:\.\d+)?|(?:sonnet|opus|haiku)-[4-9](?:[.-]\d+)*)(?:-[a-z0-9.]+)*|gemini-(?:1\.0|1\.5|[2-9](?:\.\d+)?)(?:-[a-z0-9.]+)*|grok-(?:[2-9](?:\.\d+)?|code|imagine|voice|build)(?:-[a-z0-9.]+)*|command-(?:r7b|r-plus|r|a|light)(?:-[a-z0-9.]+)*|embed-(?:english|multilingual|v[34](?:\.\d+)?)(?:-[a-z0-9.]+)*|c4ai-aya-[a-z0-9.-]+|deepseek-(?:chat|reasoner|flash|v[2-9](?:\.\d+)?|r[1-9])(?:-[a-z0-9.]+)*)\b/gi;
 
 const QUOTED_BARE_O_MODEL_REGEX = /(?<=["'`])o[134](?=["'`])/g;
 
@@ -336,7 +337,7 @@ export async function queryAgenticPressBatch(targets, { apiBase = DEFAULT_API_BA
     const res = await fetchImpl(url, {
       headers: {
         Accept: 'application/json',
-        'User-Agent': 'agenticpress-check/1.0.1 (+https://github.com/agenticpress-org/agenticpress-check)',
+        'User-Agent': `agenticpress-check/${VERSION} (+https://github.com/agenticpress-org/agenticpress-check)`,
       },
       signal: AbortSignal.timeout(15_000),
     });
@@ -447,7 +448,7 @@ export async function upsertStickyPrComment({
     Accept: 'application/vnd.github+json',
     Authorization: `Bearer ${token}`,
     'X-GitHub-Api-Version': '2022-11-28',
-    'User-Agent': 'agenticpress-check/1.0',
+    'User-Agent': `agenticpress-check/${VERSION} (+https://github.com/agenticpress-org/agenticpress-check)`,
   };
   const warnForbidden = () =>
     console.warn(
@@ -509,9 +510,61 @@ function getPrNumberFromEvent(eventPath) {
   }
 }
 
-export async function run(env = process.env, { fetchImpl = fetch } = {}) {
+export const HELP_TEXT = `agenticpress-check v${VERSION} — Catch deprecated AI models and EOL runtimes via AgenticPress
+
+Usage:
+  npx agenticpress-check [directory] [options]
+
+Options:
+  --fail-on=<sunset|deprecated|none>  Failure threshold (default: sunset)
+  --no-models                         Skip scanning source/config files for AI model IDs
+  --json                              Output machine-readable JSON instead of Markdown
+  -v, --version                       Print version and exit
+  -h, --help                          Print this help message and exit
+`;
+
+export function parseCliArgs(argv = process.argv.slice(2)) {
+  const opts = {
+    help: false,
+    version: false,
+    json: false,
+    failOn: undefined,
+    scanModels: undefined,
+    workingDir: undefined,
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '-h' || arg === '--help') {
+      opts.help = true;
+    } else if (arg === '-v' || arg === '--version') {
+      opts.version = true;
+    } else if (arg === '--json') {
+      opts.json = true;
+    } else if (arg === '--no-models') {
+      opts.scanModels = false;
+    } else if (arg.startsWith('--fail-on=')) {
+      opts.failOn = arg.slice('--fail-on='.length);
+    } else if (arg === '--fail-on') {
+      if (i + 1 >= argv.length) {
+        throw new Error('Missing value for --fail-on (expected sunset, deprecated, or none).');
+      }
+      opts.failOn = argv[++i];
+    } else if (arg.startsWith('-')) {
+      throw new Error(`Unknown option "${arg}". Run with --help for usage.`);
+    } else if (opts.workingDir === undefined) {
+      opts.workingDir = arg;
+    } else {
+      throw new Error(`Unexpected extra positional argument "${arg}".`);
+    }
+  }
+
+  return opts;
+}
+
+export async function run(env = process.env, { fetchImpl = fetch, cli = null } = {}) {
   const resolvedWorkspace = path.resolve(env.GITHUB_WORKSPACE || process.cwd());
-  const workingDir = env.INPUT_WORKING_DIRECTORY || '.';
+  const workingDir = cli?.workingDir ?? (env.INPUT_WORKING_DIRECTORY || '.');
   const scanRoot = path.resolve(resolvedWorkspace, workingDir);
   const relFromWorkspace = path.relative(resolvedWorkspace, scanRoot);
   if (relFromWorkspace.startsWith('..') || path.isAbsolute(relFromWorkspace)) {
@@ -520,9 +573,13 @@ export async function run(env = process.env, { fetchImpl = fetch } = {}) {
   if (!fs.existsSync(scanRoot) || !fs.statSync(scanRoot).isDirectory()) {
     throw new Error(`Working directory does not exist: ${workingDir}`);
   }
-  const failOn = (env.INPUT_FAIL_ON || 'sunset').trim().toLowerCase();
-  const scanModels = (env.INPUT_SCAN_MODELS || 'true').trim().toLowerCase() !== 'false';
+  const failOn = (cli?.failOn ?? (env.INPUT_FAIL_ON || 'sunset')).trim().toLowerCase();
+  const scanModels =
+    cli?.scanModels !== undefined
+      ? cli.scanModels
+      : (env.INPUT_SCAN_MODELS || 'true').trim().toLowerCase() !== 'false';
   const commentOnPr = (env.INPUT_COMMENT_ON_PR || 'false').trim().toLowerCase() === 'true';
+  const jsonOutput = cli?.json === true;
   const apiBase = env.AGENTICPRESS_API_BASE || DEFAULT_API_BASE;
 
   const targetLocations = collectTargets(scanRoot, { scanModels });
@@ -531,7 +588,24 @@ export async function run(env = process.env, { fetchImpl = fetch } = {}) {
   const stats = evaluateThresholds(results, failOn);
   const markdown = formatMarkdownReport(results, targetLocations, stats);
 
-  console.log(markdown);
+  if (jsonOutput) {
+    console.log(
+      JSON.stringify(
+        {
+          checked_at: new Date().toISOString(),
+          stats,
+          results: results.map((r) => ({
+            ...r,
+            locations: [...(targetLocations.get(r.target) ?? [])],
+          })),
+        },
+        null,
+        2,
+      ),
+    );
+  } else {
+    console.log(markdown);
+  }
 
   if (env.GITHUB_STEP_SUMMARY) {
     fs.appendFileSync(env.GITHUB_STEP_SUMMARY, `${markdown}\n`);
@@ -567,14 +641,30 @@ const isDirectExecution =
   process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
 
 if (isDirectExecution) {
-  run()
-    .then(({ stats }) => {
-      if (stats.shouldFail) {
-        process.exitCode = 1;
-      }
-    })
-    .catch((err) => {
-      console.error(`agenticpress-check failed: ${err instanceof Error ? err.message : String(err)}`);
-      process.exitCode = 1;
-    });
+  let cli;
+  try {
+    cli = parseCliArgs(process.argv.slice(2));
+  } catch (err) {
+    console.error(`agenticpress-check failed: ${err instanceof Error ? err.message : String(err)}`);
+    process.exitCode = 1;
+  }
+
+  if (cli) {
+    if (cli.help) {
+      console.log(HELP_TEXT.trimEnd());
+    } else if (cli.version) {
+      console.log(VERSION);
+    } else {
+      run(process.env, { cli })
+        .then(({ stats }) => {
+          if (stats.shouldFail) {
+            process.exitCode = 1;
+          }
+        })
+        .catch((err) => {
+          console.error(`agenticpress-check failed: ${err instanceof Error ? err.message : String(err)}`);
+          process.exitCode = 1;
+        });
+    }
+  }
 }

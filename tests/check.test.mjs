@@ -12,6 +12,7 @@ import {
   collectTargets,
   evaluateThresholds,
   formatMarkdownReport,
+  parseCliArgs,
   parseDockerfile,
   parseGitignore,
   parseGoMod,
@@ -321,6 +322,79 @@ test('run rejects working-directory path traversal outside GITHUB_WORKSPACE', as
       }),
       /working-directory must stay within GITHUB_WORKSPACE/,
     );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('scanModelIdentifiers detects xAI Grok, Cohere, and DeepSeek models while ignoring generic words', () => {
+  const sample = [
+    'const g1 = "grok-4.7";',
+    'const g2 = "grok-build-0.1";',
+    'const c1 = "embed-english-v2.0";',
+    'const c2 = "embed-v4.0";',
+    'const c3 = "command-a-03-2025";',
+    'const c4 = "c4ai-aya-expanse-8b";',
+    'const d1 = "deepseek-flash";',
+    'const d2 = "deepseek-v4-pro";',
+    'const ignore = "command-line embed-code";',
+  ].join('\n');
+  const hits = scanModelIdentifiers(sample).map((h) => h.target);
+  assert.deepEqual(hits, [
+    'grok-4.7',
+    'grok-build-0.1',
+    'embed-english-v2.0',
+    'embed-v4.0',
+    'command-a-03-2025',
+    'c4ai-aya-expanse-8b',
+    'deepseek-flash',
+    'deepseek-v4-pro',
+  ]);
+});
+
+test('parseCliArgs handles flags, positional directory, and run --json output', async () => {
+  assert.deepEqual(parseCliArgs(['./api', '--json', '--fail-on=deprecated', '--no-models']), {
+    help: false,
+    version: false,
+    json: true,
+    failOn: 'deprecated',
+    scanModels: false,
+    workingDir: './api',
+  });
+  assert.equal(parseCliArgs(['--fail-on', 'none']).failOn, 'none');
+  assert.equal(parseCliArgs(['-h']).help, true);
+  assert.equal(parseCliArgs(['-v']).version, true);
+  assert.throws(() => parseCliArgs(['--bogus']), /Unknown option/);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ap-check-cli-'));
+  try {
+    fs.writeFileSync(path.join(tmp, 'app.ts'), 'const m = "deepseek-flash";\n');
+    const result = await run(
+      { GITHUB_WORKSPACE: tmp },
+      {
+        cli: parseCliArgs(['--json', '--fail-on=none']),
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              results: [
+                {
+                  target: 'deepseek-flash',
+                  verdict: 'ACTIVE',
+                  action: 'SAFE_TO_USE',
+                  cutoff_date: null,
+                  days_remaining: null,
+                  replacement: null,
+                  entity_slug: 'deepseek-api-models',
+                },
+              ],
+            }),
+            { status: 200 },
+          ),
+      },
+    );
+    assert.equal(result.stats.checkedCount, 1);
+    assert.equal(result.stats.safeCount, 1);
+    assert.equal(result.stats.shouldFail, false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
