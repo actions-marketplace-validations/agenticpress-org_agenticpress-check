@@ -1,6 +1,6 @@
 {
   "name": "agenticpress-check",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Zero-dependency GitHub Action and CLI scanner that catches deprecated AI models, EOL runtimes, and sunsetted dependencies via AgenticPress.",
   "type": "module",
   "license": "MIT",
@@ -10,13 +10,13 @@
     "LICENSE"
   ],
   "bin": {
-    "agenticpress-check": "./scripts/check.mjs"
+    "agenticpress-check": "scripts/check.mjs"
   },
   "scripts": {
     "test": "node --test tests/check.test.mjs"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "publishConfig": {
     "access": "public"

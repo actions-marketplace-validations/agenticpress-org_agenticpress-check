@@ -13,11 +13,14 @@ import {
   evaluateThresholds,
   formatMarkdownReport,
   parseCliArgs,
+  parseContainerImageYaml,
   parseDockerfile,
   parseGitignore,
   parseGoMod,
   parsePackageJson,
   parsePyprojectToml,
+  parseToolVersions,
+  parseVersionFile,
   parseWorkflowYaml,
   queryAgenticPressBatch,
   run,
@@ -395,6 +398,56 @@ test('parseCliArgs handles flags, positional directory, and run --json output', 
     assert.equal(result.stats.checkedCount, 1);
     assert.equal(result.stats.safeCount, 1);
     assert.equal(result.stats.shouldFail, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('parseVersionFile, parseToolVersions, parseContainerImageYaml, and collectTargets cover new dev configs', () => {
+  assert.deepEqual(
+    parseVersionFile('# comment\nv20.11.1\n', 'node').map((h) => h.target),
+    ['node:20'],
+  );
+  assert.deepEqual(parseVersionFile('lts/iron\n', 'node'), []);
+  assert.deepEqual(
+    parseVersionFile('3.11.8\n', 'python').map((h) => h.target),
+    ['python:3.11'],
+  );
+
+  assert.deepEqual(
+    parseToolVersions('# asdf\nnodejs 22.12.0\npython 3.9.18\ngolang 1.24.1\npostgres 13.14\nruby 3.3.0\n').map((h) => h.target),
+    ['node:22', 'python:3.9', 'go:1.24', 'postgresql:13'],
+  );
+
+  const yaml = [
+    'services:',
+    '  db:',
+    '    image: postgres:13-alpine',
+    '  api:',
+    '    image: "node:18.20-bookworm"',
+    '  helm:',
+    '    image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"',
+    '  app:',
+    '    - image: python:3.12-slim',
+  ].join('\n');
+  assert.deepEqual(
+    parseContainerImageYaml(yaml).map((h) => h.target),
+    ['postgresql:13', 'node:18', 'python:3.12'],
+  );
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ap-check-configs-'));
+  try {
+    fs.writeFileSync(path.join(tmp, '.nvmrc'), '22\n');
+    fs.writeFileSync(path.join(tmp, '.python-version'), '3.12.4\n');
+    fs.writeFileSync(path.join(tmp, '.tool-versions'), 'golang 1.25.0\n');
+    fs.writeFileSync(path.join(tmp, 'docker-compose.yml'), 'services:\n  db:\n    image: postgres:13-alpine\n');
+    const collected = collectTargets(tmp);
+    assert.deepEqual([...collected.keys()].sort(), [
+      'go:1.25',
+      'node:22',
+      'postgresql:13',
+      'python:3.12',
+    ]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-export const VERSION = '1.1.0';
+export const VERSION = '1.2.0';
 export const DEFAULT_API_BASE = 'https://agenticpress.org';
 export const BATCH_LIMIT = 15;
 export const MAX_SCANNED_FILES = 10_000;
@@ -163,7 +163,7 @@ function normalizeSemverConstraint(runtime, raw) {
     const op = m[1] || '';
     if (op === '<' || op === '<=') continue;
     const ver = m[2];
-    if (runtime === 'node') targets.add(`node:${ver.split('.')[0]}`);
+    if (runtime === 'node' || runtime === 'postgresql') targets.add(`${runtime}:${ver.split('.')[0]}`);
     else targets.add(`${runtime}:${ver}`);
   }
   return [...targets];
@@ -252,6 +252,69 @@ export function parseWorkflowYaml(content) {
   return targets;
 }
 
+export function parseVersionFile(content, runtime) {
+  const targets = [];
+  const lines = content.split(/\r?\n/);
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const cleaned = lines[idx].replace(/#.*$/, '').trim();
+    if (!cleaned) continue;
+    if (/^(?:lts\/|system$|latest$|default$|node$)/i.test(cleaned)) break;
+    if (!/\d/.test(cleaned)) break;
+    for (const target of normalizeSemverConstraint(runtime, cleaned)) {
+      targets.push({ target, line: idx + 1 });
+    }
+    break;
+  }
+  return targets;
+}
+
+const TOOL_VERSIONS_RUNTIME_MAP = new Map([
+  ['nodejs', 'node'],
+  ['node', 'node'],
+  ['python', 'python'],
+  ['golang', 'go'],
+  ['go', 'go'],
+  ['postgres', 'postgresql'],
+  ['postgresql', 'postgresql'],
+]);
+
+export function parseToolVersions(content) {
+  const targets = [];
+  const lines = content.split(/\r?\n/);
+  lines.forEach((line, idx) => {
+    const cleaned = line.replace(/#.*$/, '').trim();
+    if (!cleaned) return;
+    const parts = cleaned.split(/\s+/);
+    const runtime = TOOL_VERSIONS_RUNTIME_MAP.get(parts[0].toLowerCase());
+    if (!runtime || parts.length < 2) return;
+    for (const rawVer of parts.slice(1)) {
+      if (!rawVer || /^(?:system|latest|ref:|path:)/i.test(rawVer)) continue;
+      if (!/^\d/.test(rawVer.replace(/^v/i, ''))) continue;
+      for (const target of normalizeSemverConstraint(runtime, rawVer)) {
+        targets.push({ target, line: idx + 1 });
+      }
+    }
+  });
+  return targets;
+}
+
+export function parseContainerImageYaml(content) {
+  const targets = [];
+  const lines = content.split(/\r?\n/);
+  lines.forEach((line, idx) => {
+    const stripped = line.replace(/#.*$/, '');
+    const match = stripped.match(/^\s*(?:-\s*)?image:\s*(.+)$/);
+    if (!match) return;
+    const raw = match[1].trim();
+    if (!raw || raw.includes('{{') || raw.includes('${')) return;
+    const normalized = normalizeImageTarget(raw);
+    if (normalized) {
+      targets.push({ target: normalized, line: idx + 1 });
+    }
+  });
+  return targets;
+}
+
 export function scanModelIdentifiers(content) {
   const targets = [];
   const lines = content.split(/\r?\n/);
@@ -311,6 +374,14 @@ export function collectTargets(rootDir, { scanModels = true } = {}) {
       for (const hit of parseGoMod(content)) record(hit.target, posixRel, hit.line);
     } else if (/^\.github\/workflows\/.+\.ya?ml$/i.test(posixRel)) {
       for (const hit of parseWorkflowYaml(content)) record(hit.target, posixRel, hit.line);
+    } else if (base === '.nvmrc' || base === '.node-version') {
+      for (const hit of parseVersionFile(content, 'node')) record(hit.target, posixRel, hit.line);
+    } else if (base === '.python-version') {
+      for (const hit of parseVersionFile(content, 'python')) record(hit.target, posixRel, hit.line);
+    } else if (base === '.tool-versions') {
+      for (const hit of parseToolVersions(content)) record(hit.target, posixRel, hit.line);
+    } else if (/\.ya?ml$/i.test(base) && !shouldSkipModelScan(posixRel)) {
+      for (const hit of parseContainerImageYaml(content)) record(hit.target, posixRel, hit.line);
     }
 
     if (scanModels && MODEL_SCAN_EXTENSIONS.has(ext) && !shouldSkipModelScan(posixRel)) {

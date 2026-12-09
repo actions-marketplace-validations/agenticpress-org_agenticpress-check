@@ -19,7 +19,7 @@ jobs:
       - uses: agenticpress-org/agenticpress-check@v1
 ```
 
-Zero API keys, zero tokens, zero npm installs. Runs in ~2 seconds on Node 20+ (Node 24 LTS recommended).
+Zero API keys, zero tokens, zero npm installs. Runs in ~2 seconds on Node 22+ (Node 24 LTS recommended).
 
 ## 1-Command CLI (`npx agenticpress-check`)
 
@@ -44,11 +44,12 @@ npx agenticpress-check --no-models
 `agenticpress-check` walks your repository (respecting `.gitignore` and skipping `node_modules`, `dist`, `.venv`, `vendor`, etc.) and extracts targets from:
 
 1. **`Dockerfile` / `*.dockerfile`**: `FROM` base images (`node:*`, `python:*`, `golang:*`, `alpine:*`, `ubuntu:*`, `postgres:*`)
-2. **`package.json`**: `engines.node`
-3. **`pyproject.toml`**: `requires-python`
-4. **`go.mod`**: `go <version>`
-5. **`.github/workflows/*.yml`**: `runs-on: ubuntu-*`, `node-version`, `python-version`, `go-version`
-6. **Code & configs (optional, enabled by default)**: AI model IDs (`gpt-*`, `o1*`, `o3*`, `o4-mini*`, `text-embedding-*`, `claude-*`, `gemini-*`, `grok-*`, `deepseek-*`, `command-*`, `embed-*`, `c4ai-aya-*`; skips docs, lockfiles, and test files)
+2. **`docker-compose*.yml` & Kubernetes/Helm YAML**: `image:` base images (`node:*`, `python:*`, `golang:*`, `alpine:*`, `ubuntu:*`, `postgres:*`)
+3. **`package.json`, `.nvmrc`, `.node-version`**: Node.js version constraints (`engines.node` or pinned version)
+4. **`pyproject.toml`, `.python-version`**: Python version constraints
+5. **`go.mod`, `.tool-versions`**: Go versions and asdf/mise `.tool-versions` (`nodejs`, `python`, `golang`, `postgres`)
+6. **`.github/workflows/*.yml`**: `runs-on: ubuntu-*`, `node-version`, `python-version`, `go-version`
+7. **Code & configs (optional, enabled by default)**: AI model IDs (`gpt-*`, `o1*`, `o3*`, `o4-mini*`, `text-embedding-*`, `claude-*`, `gemini-*`, `grok-*`, `deepseek-*`, `command-*`, `embed-*`, `c4ai-aya-*`; skips docs, lockfiles, and test files)
 
 Extracted targets are deduplicated and queried in batches of up to 15 via `GET https://agenticpress.org/api/check?targets=...`.
 
