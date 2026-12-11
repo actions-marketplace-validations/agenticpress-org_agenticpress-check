@@ -21,16 +21,35 @@ jobs:
 
 Zero API keys, zero tokens, zero npm installs. Runs in ~2 seconds on Node 22+ (Node 24 LTS recommended).
 
+## 1-Command CLI (`npx agenticpress-check`)
+
+Coding agents and engineers can audit any project right from the shell without installing anything:
+
+```bash
+# Scan the current repo and fail if any sunsetted model or EOL runtime is found
+npx agenticpress-check
+
+# Output structured JSON (ideal for AI coding agents)
+npx agenticpress-check --json
+
+# Fail on deprecated targets too, targeting a subdirectory
+npx agenticpress-check --fail-on=deprecated ./packages/api
+
+# Run runtime/OS/workflow checks only
+npx agenticpress-check --no-models
+```
+
 ## What It Scans
 
 `agenticpress-check` walks your repository (respecting `.gitignore` and skipping `node_modules`, `dist`, `.venv`, `vendor`, etc.) and extracts targets from:
 
 1. **`Dockerfile` / `*.dockerfile`**: `FROM` base images (`node:*`, `python:*`, `golang:*`, `alpine:*`, `ubuntu:*`, `postgres:*`)
-2. **`package.json`**: `engines.node`
-3. **`pyproject.toml`**: `requires-python`
-4. **`go.mod`**: `go <version>`
-5. **`.github/workflows/*.yml`**: `runs-on: ubuntu-*`, `node-version`, `python-version`, `go-version`
-6. **Code & configs (optional, enabled by default)**: AI model IDs (`gpt-*`, `o1*`, `o3*`, `o4-mini*`, `text-embedding-*`, `claude-*`, `gemini-*`; skips docs, lockfiles, and test files)
+2. **`docker-compose*.yml` & Kubernetes/Helm YAML**: `image:` base images (`node:*`, `python:*`, `golang:*`, `alpine:*`, `ubuntu:*`, `postgres:*`)
+3. **`package.json`, `.nvmrc`, `.node-version`**: Node.js version constraints (`engines.node` or pinned version)
+4. **`pyproject.toml`, `.python-version`**: Python version constraints
+5. **`go.mod`, `.tool-versions`**: Go versions and asdf/mise `.tool-versions` (`nodejs`, `python`, `golang`, `postgres`)
+6. **`.github/workflows/*.yml`**: `runs-on: ubuntu-*`, `node-version`, `python-version`, `go-version`
+7. **Code & configs (optional, enabled by default)**: AI model IDs (`gpt-*`, `o1*`, `o3*`, `o4-mini*`, `text-embedding-*`, `claude-*`, `gemini-*`, `grok-*`, `deepseek-*`, `command-*`, `embed-*`, `c4ai-aya-*`; skips docs, lockfiles, and test files)
 
 Extracted targets are deduplicated and queried in batches of up to 15 via `GET https://agenticpress.org/api/check?targets=...`.
 
@@ -59,10 +78,10 @@ Check any list of runtimes or AI models right from your terminal:
 curl -s "https://agenticpress.org/api/check?targets=gpt-4o,claude-3-5-sonnet-20241022,node:18,python:3.12" | jq
 ```
 
-Or run the scanner locally against the current directory:
+Or run the CLI against the current directory with JSON output:
 
 ```bash
-node ./scripts/check.mjs
+npx agenticpress-check --json
 ```
 
 ## Connect the AgenticPress MCP Server (`org.agenticpress/mcp`)

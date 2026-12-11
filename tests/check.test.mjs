@@ -5,20 +5,28 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   BATCH_LIMIT,
+  MAX_GITIGNORE_LINE_LENGTH,
+  MAX_SCANNED_FILES,
   STICKY_MARKER,
   chunkArray,
   collectTargets,
   evaluateThresholds,
   formatMarkdownReport,
+  parseCliArgs,
+  parseContainerImageYaml,
   parseDockerfile,
+  parseGitignore,
   parseGoMod,
   parsePackageJson,
   parsePyprojectToml,
+  parseToolVersions,
+  parseVersionFile,
   parseWorkflowYaml,
   queryAgenticPressBatch,
   run,
   scanModelIdentifiers,
   upsertStickyPrComment,
+  walkRepoFiles,
 } from '../scripts/check.mjs';
 
 test('parseDockerfile extracts runtime and OS versions accurately', () => {
@@ -282,4 +290,165 @@ test('run fails fast when working-directory does not exist', async () => {
     }),
     /Working directory does not exist/,
   );
+});
+
+test('parseGitignore safely skips overly long lines, collapses repeated ** globs, and walkRepoFiles respects maxFiles cap', () => {
+  const longLine = 'a/'.repeat(MAX_GITIGNORE_LINE_LENGTH) + '*.log';
+  const rules = parseGitignore(`${longLine}\n**/**/**/dist/\n*.tmp\n`);
+  assert.equal(rules.length, 2);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ap-check-limits-'));
+  try {
+    for (let i = 0; i < 6; i += 1) {
+      fs.writeFileSync(path.join(tmp, `file-${i}.ts`), 'const m = "gpt-5";\n');
+    }
+    const capped = walkRepoFiles(tmp, { maxFiles: 3 });
+    assert.equal(capped.length, 3);
+    assert.ok(MAX_SCANNED_FILES === 10_000);
+
+    // Oversized (>512 KB) files are skipped gracefully
+    fs.writeFileSync(path.join(tmp, 'huge.json'), '{"k":"' + 'x'.repeat(550 * 1024) + '"}\n');
+    const collected = collectTargets(tmp, { scanModels: true });
+    assert.ok(collected.has('gpt-5'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('run rejects working-directory path traversal outside GITHUB_WORKSPACE', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ap-check-ws-'));
+  try {
+    await assert.rejects(
+      run({
+        GITHUB_WORKSPACE: tmp,
+        INPUT_WORKING_DIRECTORY: '../../',
+      }),
+      /working-directory must stay within GITHUB_WORKSPACE/,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('scanModelIdentifiers detects xAI Grok, Cohere, and DeepSeek models while ignoring generic words', () => {
+  const sample = [
+    'const g1 = "grok-4.7";',
+    'const g2 = "grok-build-0.1";',
+    'const c1 = "embed-english-v2.0";',
+    'const c2 = "embed-v4.0";',
+    'const c3 = "command-a-03-2025";',
+    'const c4 = "c4ai-aya-expanse-8b";',
+    'const d1 = "deepseek-flash";',
+    'const d2 = "deepseek-v4-pro";',
+    'const ignore = "command-line embed-code";',
+  ].join('\n');
+  const hits = scanModelIdentifiers(sample).map((h) => h.target);
+  assert.deepEqual(hits, [
+    'grok-4.7',
+    'grok-build-0.1',
+    'embed-english-v2.0',
+    'embed-v4.0',
+    'command-a-03-2025',
+    'c4ai-aya-expanse-8b',
+    'deepseek-flash',
+    'deepseek-v4-pro',
+  ]);
+});
+
+test('parseCliArgs handles flags, positional directory, and run --json output', async () => {
+  assert.deepEqual(parseCliArgs(['./api', '--json', '--fail-on=deprecated', '--no-models']), {
+    help: false,
+    version: false,
+    json: true,
+    failOn: 'deprecated',
+    scanModels: false,
+    workingDir: './api',
+  });
+  assert.equal(parseCliArgs(['--fail-on', 'none']).failOn, 'none');
+  assert.equal(parseCliArgs(['-h']).help, true);
+  assert.equal(parseCliArgs(['-v']).version, true);
+  assert.throws(() => parseCliArgs(['--bogus']), /Unknown option/);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ap-check-cli-'));
+  try {
+    fs.writeFileSync(path.join(tmp, 'app.ts'), 'const m = "deepseek-flash";\n');
+    const result = await run(
+      { GITHUB_WORKSPACE: tmp },
+      {
+        cli: parseCliArgs(['--json', '--fail-on=none']),
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              results: [
+                {
+                  target: 'deepseek-flash',
+                  verdict: 'ACTIVE',
+                  action: 'SAFE_TO_USE',
+                  cutoff_date: null,
+                  days_remaining: null,
+                  replacement: null,
+                  entity_slug: 'deepseek-api-models',
+                },
+              ],
+            }),
+            { status: 200 },
+          ),
+      },
+    );
+    assert.equal(result.stats.checkedCount, 1);
+    assert.equal(result.stats.safeCount, 1);
+    assert.equal(result.stats.shouldFail, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('parseVersionFile, parseToolVersions, parseContainerImageYaml, and collectTargets cover new dev configs', () => {
+  assert.deepEqual(
+    parseVersionFile('# comment\nv20.11.1\n', 'node').map((h) => h.target),
+    ['node:20'],
+  );
+  assert.deepEqual(parseVersionFile('lts/iron\n', 'node'), []);
+  assert.deepEqual(
+    parseVersionFile('3.11.8\n', 'python').map((h) => h.target),
+    ['python:3.11'],
+  );
+
+  assert.deepEqual(
+    parseToolVersions('# asdf\nnodejs 22.12.0\npython 3.9.18\ngolang 1.24.1\npostgres 13.14\nruby 3.3.0\n').map((h) => h.target),
+    ['node:22', 'python:3.9', 'go:1.24', 'postgresql:13'],
+  );
+
+  const yaml = [
+    'services:',
+    '  db:',
+    '    image: postgres:13-alpine',
+    '  api:',
+    '    image: "node:18.20-bookworm"',
+    '  helm:',
+    '    image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"',
+    '  app:',
+    '    - image: python:3.12-slim',
+  ].join('\n');
+  assert.deepEqual(
+    parseContainerImageYaml(yaml).map((h) => h.target),
+    ['postgresql:13', 'node:18', 'python:3.12'],
+  );
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ap-check-configs-'));
+  try {
+    fs.writeFileSync(path.join(tmp, '.nvmrc'), '22\n');
+    fs.writeFileSync(path.join(tmp, '.python-version'), '3.12.4\n');
+    fs.writeFileSync(path.join(tmp, '.tool-versions'), 'golang 1.25.0\n');
+    fs.writeFileSync(path.join(tmp, 'docker-compose.yml'), 'services:\n  db:\n    image: postgres:13-alpine\n');
+    const collected = collectTargets(tmp);
+    assert.deepEqual([...collected.keys()].sort(), [
+      'go:1.25',
+      'node:22',
+      'postgresql:13',
+      'python:3.12',
+    ]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
